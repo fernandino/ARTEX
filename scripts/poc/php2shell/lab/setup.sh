@@ -1,7 +1,20 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-echo "Setting up PHP 8.2.34 vulnerable lab environment..."
+# This lab is vulnerable on purpose (LFI to RCE). It is confined as follows:
+#   - it refuses to start unless ARTEX_ALLOW_UNSAFE_LAB=1 is set;
+#   - the only published port is nginx on 127.0.0.1:18080;
+#   - php-fpm (the component that gets code execution) sits only on an
+#     internal network: no published port, no route to the internet or LAN;
+#   - no privileged mode, default seccomp profile, capabilities dropped,
+#     no-new-privileges, read-only config and webroot mounts, pid/memory caps.
+# Stop it when done: docker compose down
+if [ "${ARTEX_ALLOW_UNSAFE_LAB:-0}" != "1" ]; then
+  echo "[BLOCKED] Refusing to start the vulnerable PHP lab without ARTEX_ALLOW_UNSAFE_LAB=1" >&2
+  exit 1
+fi
+
+echo "Setting up isolated PHP 8.2.34 lab environment (loopback-only, unprivileged)..."
 
 cd "$(dirname "$0")"
 
@@ -79,37 +92,57 @@ server {
 EOF
 
 # Docker Compose
+# nginx needs a non-internal network for its loopback port to be published
+# (Docker does not publish ports of containers attached only to internal
+# networks); php-fpm stays on the internal network alone.
 cat > docker-compose.yml << 'EOF'
 services:
   php:
     image: php:8.2-fpm
     container_name: php2shell-lab
-    ports: ["9000:9000"]
+    expose: ["9000"]
     volumes:
-      - ./webroot:/var/www/html
-      - ./php.ini:/usr/local/etc/php/php.ini
-    security_opt: [seccomp:unconfined]
-    privileged: true
+      - ./webroot:/var/www/html:ro
+      - ./php.ini:/usr/local/etc/php/php.ini:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    cap_add: ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "KILL"]
+    pids_limit: 256
+    mem_limit: 1g
+    networks: [lab_internal]
     command: >
       bash -c "mkdir -p /tmp/sessions && chmod 1777 /tmp/sessions && php-fpm"
 
   nginx:
     image: nginx:alpine
     container_name: php2shell-nginx
-    ports: ["18080:80"]
+    ports: ["127.0.0.1:18080:80"]
     volumes:
-      - ./webroot:/var/www/html
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf
+      - ./webroot:/var/www/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    cap_add: ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "NET_BIND_SERVICE"]
+    pids_limit: 128
+    mem_limit: 256m
+    networks: [lab_internal, lab_edge]
     depends_on: [php]
+
+networks:
+  lab_internal:
+    internal: true
+  lab_edge: {}
 EOF
 
 echo "Starting containers..."
-docker compose up -d --build
+docker compose up -d
 
 echo ""
 echo "Lab ready!"
 echo "  HTTP: http://127.0.0.1:18080"
-echo "  FCGI: 127.0.0.1:9000"
+echo "  FCGI: not published (php-fpm is reachable only from nginx)"
+echo ""
+echo "Stop:  docker compose down   (run from this lab directory)"
 echo ""
 echo "Run POCs:"
 echo "  python3 ../poc/verify_session_injection.py"
